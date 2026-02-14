@@ -1,0 +1,162 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import os
+import json
+import requests
+import logging
+from logging.handlers import TimedRotatingFileHandler
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import hashlib
+import multiprocessing
+import time
+
+# =================== CONFIG ===================
+JELLYFIN_SERVER = "http://xxx.xxx.xxx.xxx:xxxx"
+API_KEY = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+USER_ID = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+ANDROID_MUSIC_ROOT = "/storage/EFF8-B2F0/Music"
+EXPORT_FOLDER = r"/mnt/m3u8playlists"
+CACHE_FILE = Path(EXPORT_FOLDER) / ".playlist_cache.json"
+
+# Flags
+VERBOSE = True
+DRY_RUN = False
+USE_THREADS = True
+INCREMENTAL = True
+CACHE_OPTIMIZE = True
+
+# Threads
+MAX_THREADS = multiprocessing.cpu_count()
+
+# Retry settings
+MAX_RETRIES = 5
+RETRY_BACKOFF = 2  # exponential factor in seconds
+# =============================================
+
+# Setup logging
+logger = logging.getLogger("jellyfin_to_poweramp")
+logger.setLevel(logging.INFO)
+handler = TimedRotatingFileHandler("jellyfin_to_poweramp.log", when="midnight", backupCount=7)
+formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(message)s')
+handler.setFormatter(formatter)
+logger.addHandler(handler)
+
+if VERBOSE:
+    console = logging.StreamHandler()
+    console.setFormatter(formatter)
+    logger.addHandler(console)
+
+# ---------------- Cache ----------------
+if CACHE_FILE.exists() and CACHE_OPTIMIZE:
+    with open(CACHE_FILE, "r", encoding="utf-8") as f:
+        track_cache = json.load(f)
+else:
+    track_cache = {}
+
+def save_cache():
+    if CACHE_OPTIMIZE and not DRY_RUN:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump(track_cache, f)
+
+# ---------------- Helpers ----------------
+def jellyfin_get(endpoint, params=None):
+    headers = {"X-Emby-Token": API_KEY}
+    url = f"{JELLYFIN_SERVER}/{endpoint}"
+    for attempt in range(1, MAX_RETRIES + 1):
+        try:
+            r = requests.get(url, headers=headers, params=params, timeout=30)
+            r.raise_for_status()
+            return r.json()
+        except requests.HTTPError as e:
+            logger.warning(f"HTTP error for {url} (attempt {attempt}/{MAX_RETRIES}): {e}")
+        except requests.RequestException as e:
+            logger.warning(f"Request error for {url} (attempt {attempt}/{MAX_RETRIES}): {e}")
+        sleep_time = RETRY_BACKOFF ** attempt
+        logger.info(f"Retrying in {sleep_time} seconds...")
+        time.sleep(sleep_time)
+    logger.error(f"Failed to fetch {url} after {MAX_RETRIES} attempts")
+    return None
+
+def get_playlists():
+    params = {"IncludeItemTypes": "Playlist", "Recursive": "true"}
+    data = jellyfin_get(f"Users/{USER_ID}/Items", params)
+    if data and "Items" in data:
+        return [pl for pl in data["Items"] if pl.get("MediaType") == "Audio"]
+    return []
+
+def get_playlist_items(playlist_id):
+    params = {
+        "IncludeItemTypes": "Audio",
+        "ParentId": playlist_id,
+        "Fields": "Path,Album,Artists,SortName,IndexNumber",
+        "Recursive": "false"
+    }
+    data = jellyfin_get(f"Users/{USER_ID}/Items", params)
+    if data and "Items" in data:
+        return data["Items"]
+    return []
+
+def jellyfin_path_to_android(jellyfin_path):
+    rel_path = os.path.relpath(jellyfin_path, "/mnt/music")
+    android_path = os.path.join(ANDROID_MUSIC_ROOT, rel_path)
+    return android_path.replace("\\", "/")
+
+def playlist_hash(tracks):
+    hasher = hashlib.md5()
+    for t in tracks:
+        path = t.get("Path", "")
+        hasher.update(path.encode("utf-8"))
+    return hasher.hexdigest()
+
+def write_m3u8(playlist_name, tracks):
+    export_file = Path(EXPORT_FOLDER) / f"{playlist_name}.m3u8"
+    if DRY_RUN:
+        logger.info(f"Dry run: would write {len(tracks)} tracks to {export_file}")
+        return
+    os.makedirs(EXPORT_FOLDER, exist_ok=True)
+    with open(export_file, "w", encoding="utf-8") as f:
+        f.write("#EXTM3U\n")
+        for t in tracks:
+            path = jellyfin_path_to_android(t["Path"])
+            f.write(f"{path}\n")
+    logger.info(f"  Wrote {len(tracks)} tracks: {export_file}")
+
+def export_playlist(pl):
+    pid = pl["Id"]
+    name = pl["Name"]
+    logger.info(f"Exporting: {name}")
+
+    items = get_playlist_items(pid)
+    if not items:
+        logger.info("  (no audio tracks)")
+        return
+
+    if INCREMENTAL:
+        current_hash = playlist_hash(items)
+        if track_cache.get(name) == current_hash:
+            logger.info("  Skipped (unchanged playlist)")
+            return
+        track_cache[name] = current_hash
+
+    write_m3u8(name, items)
+
+# ---------------- Main ----------------
+def main():
+    playlists = get_playlists()
+    logger.info(f"Found {len(playlists)} playlists")
+
+    if USE_THREADS:
+        with ThreadPoolExecutor(max_workers=MAX_THREADS) as executor:
+            executor.map(export_playlist, playlists)
+    else:
+        for pl in playlists:
+            export_playlist(pl)
+
+    save_cache()
+    logger.info("Done.")
+
+if __name__ == "__main__":
+    main()
+
